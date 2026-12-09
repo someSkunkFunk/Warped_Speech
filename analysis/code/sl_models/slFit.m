@@ -1,4 +1,4 @@
-function fit = sl_fit(data, spec, opts)
+function fit = slFit(data, spec, opts)
 % SL_FIt fit an SL model (env | peakrate | reset) to EEG by vectorized grid
 % search (+ optional local refinement), with analytic gain & phase.
 %   fit = sl_fit(data, spec)
@@ -23,7 +23,7 @@ function fit = sl_fit(data, spec, opts)
 %       (intercept removed by centering). Then A=hypot(b1, b2) and psi =
 %       atan2(-b2, b1).
 %   Why Delay is NOT analytic: shifting the regressors, w(t) -> w(t-d) is
-%   nonlinear in d, and a delay cannot be replaced by the phase offset psy
+%   nonlinear in d, and a delay cannot be replaced by the phase offset psi
 %   (they differ after every reset or kick). So for each candidate d, the
 %   regression is re-solved on the shifted regressors and the best-scoring
 %   d is kept. Resolution is one sample (1000/fs ms). Because the rotation
@@ -48,5 +48,58 @@ function fit = sl_fit(data, spec, opts)
 % OUTPUT fields: params (struct of nU x G arrays for the searched
 % parameters), gain (A), psi, delay_ms, score, r, groups, grid_points,
 % surface, scale, spec, opts
+tStart= tic;
+if nargin < 3 || isempty(opts), opts=struct(); end
+opts=fitDefaults(opts);
+
+
+if ~data.hasEeg, error('slFit:noeeg','data has no EEG.'); end
+
+namesAll={'fNat','lambda','kappa'};
+isFree=cellfun(@(n) spec.(n),namesAll);
+if strcmp(spec.model,'reset') && any(isFree(2:3))
+    warning('slFit:reset', 'lambda/kappa are unused by the reset model; irnoring.');
+    isFree(2:3)=false;
+end
+freeNames=namesAll(isFree);
+nf=numel(freeNames);
+
+% --- parameter grid
+% note grids dont have to be square, hence cells
+gv=cell(1,nf);
+for kk=1:nf
+    p=spec.(freeNames{kk});
+    if strcmp(p.scale,'log'), gv{kk}=logspace(log10(p.range(1)),log10(p.range(2)), p.n);
+    else, gv{kk}=linspace(p.range(1), p.range(2), p.n); end
+end
+if nf==0
+    Gpts=zeros(1,0);
+else
+    grids=cell(1,nf);
+    [grids{:}]=ndgrid(gv{:});
+    Gpts=cell2mat(cellfun(@(x) x(:), grids, 'UniformOutput',false));
+end
+P=size(Gpts,1);
+
+%--- channels, groups, context ---
+if ischar(opts.channels), chn=1:data.n_chan; else chn=opts.channels(:)'; end
+nU=numel(chn); if opts.averageChannels, nU=1; end
+if isfield(opts,'scale') && ~isempty(opts.scale)
+    scale=opts.scale; % reuse normalization of an earlier fit (kappa keeps its meaning)
+else
+    scale=slDriveScale(data,spec.drive);
+end
+
+
+%% --- local functions
+function o=fitDefaults(o)
+d=struct('poolSubjects', true, 'poolConditions', true, 'channels','each', ...
+    'averageChannels', false, 'shareDynamics', false, 'delaysMs',0,'burnInS',0, ...
+    'phase','free','obsPhase',0,'refine','none','maxRefineUnits',60, 'refineMaxeval',120, ...
+    'chunk', 265, 'useParallel',false,'scale',[],'keepSurface',true,'verbose',true);
+f=fieldnames(d);
+for kk=1:numel(f)
+    if ~isfield(o,f{kk}), o.(f{kk})=d.(f{kk}); end
+end
 
 end
