@@ -27,7 +27,6 @@ switch spec.model
             Se(stim.ev_idx(ok))=w(ok);
             c=conv(Se,g);
             drive.cont=c(half+1:half+N);
-
         end
         drive.evIdx=stim.evIdx(:); drive.evW=w;
     case 'reset'

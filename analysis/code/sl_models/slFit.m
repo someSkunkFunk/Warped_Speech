@@ -82,14 +82,122 @@ end
 P=size(Gpts,1);
 
 %--- channels, groups, context ---
-if ischar(opts.channels), chn=1:data.n_chan; else chn=opts.channels(:)'; end
+if ischar(opts.channels)
+    chn=1:data.n_chan; 
+else 
+    chn=opts.channels(:)'; 
+end
+% number of oscillating units...
 nU=numel(chn); if opts.averageChannels, nU=1; end
 if isfield(opts,'scale') && ~isempty(opts.scale)
     scale=opts.scale; % reuse normalization of an earlier fit (kappa keeps its meaning)
 else
     scale=slDriveScale(data,spec.drive);
 end
-
+[ctx, groups]=buildContext(data, spec, opts, chn, scale);
+nG=numel(groups.subj);
+% --- grid search (chunked, vectorized over parameters) ---
+chunk=opts.chunk;
+% huh??
+chunk=max(8, min(chunk, flor(3e8 / (16*nU*nG*numel(ctx.dsamp)))));
+edges=[1:chunk:P, P+1]; nChunks=numel(edges) - 1;
+keepSurface= opts.keepSurface && (P*nU*nG<=2e7);
+res=cell(nChunks, 1);
+if opts.verbose
+    fprintf('slFit:[%s]: %d grid points, %d unit(s) x %d group(s), %d stimuli\n',...
+        spec.model, P, nU, nG, data.nStim);
+end
+if opts.useParallel
+    parfor ci=1:nChunks
+        res{ci}=runChunk(ctx,spec,freeNames,Gpts(edges(ci):edges(ci+1)-1,:), ...
+        nU, nG, keepSurface, opts.shareDynamics);
+    end
+else
+    for ci=1:nChunks
+        res{ci}=runChunk(ctx,spec,freeNames,Gpts(edges(ci):edges(ci+1)-1,:), ...
+            nU, nG, keepSurface, opts.shareDynamics);
+        if opts.verbose
+            fprintf(' chunk %d/%d (%.1fs)\n', ci, nChunks, toc(t_start));
+        end
+    end
+end
+bestS=-Inf(nU, nG); bestIdx=ones(nU,nG); bestB=zeros(nU,nG); bestD=ones(nU, nG);
+crit=-Inf(1,nG);
+if keepSurface
+    surface=zeros(P, nU, nG, 'single'); 
+else
+    surface =[];
+end
+for ci = 1:nChunks
+    r=res{ci}; off=edges(ci)-1;
+    if opts.shareDynamics
+        for g=find(r.crit>crit)
+            bestS(:,g)=r.S(:,g); bestIdx(:,g)=r.idx(:,g)+off;
+            bestB(:,g)=r.B(:,g); bestD(:,g)=r.D(:,g); crit(g)=r.crit(g);
+        end
+    else
+        upd=r.S>bestS;
+        bestS(upd)=r.S(upd); bestIdx(upd)=r.idx(upd)+off;
+        bestB(upd)=r.B(upd); bestD(upd)=r.D(upd);
+    end
+    if keepSurface
+        surface(edges(ci):edges(ci+1)-1, :, :)=r.surface;
+    end
+end
+bestP=zeros(nU, nG, nf);
+for kk=1:nf
+    bestP(:,:,kk)=reshape(Gpts(bestIdx(:), k), nU, nG);
+end
+% --- optional local refinement ---
+if strcmp(opts.refine, 'unit') && nf > 0
+    nUnits=nU*nG;
+    if nUnits>opts.maxRefineUnits
+        warning('slFit:refine', '%d units > opts.maxRefineUnits (%d): skipping refinement', ...
+        nUnits, opts.maxRefineUnits)
+    else
+        for g=1:nG
+            if opts.shareDynamics
+                units={1:nU}; % one joint refinement per group
+            else
+                units=num2cell(1:nU); % one refinement per electrode unit
+            end
+            for q=1:numel(units)
+                cs=units{q};
+                p0=squeeze(bestP(cs(1),g,:)).';
+                [pn, sn, Bn, Dn]=refineUnit(ctx, spec, freeNames, g, cs, p0, ...
+                mean(bestS(cs,g)), opts);
+                if mean(sn)>mean(bestS(cs,g))
+                    for kk=1:nf
+                        bestP(cs,g,kk)=pn(kk);
+                    end
+                    bestS(cs,g)=sn(:); bestB(cs,g)=Bn(:); bestD(cs,g)=Dn(:);
+                end
+            end
+            if opts.verbose
+                fprintf('refined group %d/%d\n', g,nG);
+            end
+        end
+    end
+end
+% --- pack ---
+fit.model=spec.model; fit.spec=spec; fit.opts=opts; fit.scale=scale;
+fit.freeNames=freeNames; fit.gridPoints=Gpts; fit.surface=surface;
+fit.params=struct();
+for kk=1:nf
+    fit.params.(freeNames{kk})= reshape(bestP(:,:,k), nU, nG);
+end
+fit.score=bestS;
+fit.r=sign(bestS) .* sqrt(abs(bestS));% why sqrt again?
+fit.gain=abs(bestB);
+fit.psi=atan2(imag(bestB), real(bestB));
+fit.delayMs=reshape(ctx.dsamp(bestD)*1000 / data.fs, nU, nG);
+fit.groups=groups; fit.channels=chn; fit.nUnits=nU; fit.fs=data.fs;
+fit.elapsedS=toc(tStart);
+if opts.verbose
+    fprintf('slFit done in %.1f s. median r= %.3f\n', ...
+    fit.elapsedS, median(fit.r(:)));
+end
+end % <- slFit end 
 
 %% --- local functions
 function o=fitDefaults(o)
@@ -101,5 +209,64 @@ f=fieldnames(d);
 for kk=1:numel(f)
     if ~isfield(o,f{kk}), o.(f{kk})=d.(f{kk}); end
 end
+end
 
+function [ctx, groups]=buildContext(data, spec, opts, chn, scale)
+% does all the work in slFit that does not depend on the model paramters,
+% once, before grid search starts.
+% Returns ctx: struct that later functions (like runChunk, evalGrid,
+% refineUnit) read from and never modify
+% makes it possible to avoid having to recompute data-side quantities like
+% EEG sums, trial counts, and stimulus drive again at every grid point and
+% for every candidate model. Instead, search only has to re-simulate and
+% run matrix products.
+fs=data.fs; nS=data.nStim;
+tr=data.trial; ntr=numel(tr.stim);
+skey=ones(ntr,1); if ~opts.poolSubjects, skey=tr.subj; end
+ckey=ones(ntr,1); if ~opts.poolConditions, ckey=tr.cond; end
+[gk, ~, gid]=unique([skey ckey], 'rows');
+nG=size(gk, 1);
+groups.subj=gk(:,1) .* double(~opt.poolSubjects);
+groups.cond=gk(:,2) .* double(~opts.poolConditions);
+nU=numel(chn); if opts.averageChannels, nU=1; end
+% delay samples
+dsamp=unique(round(opts.delays_ms(:)' * fs / 1000));
+ctx.fs=fs; ctx.dsamp=dsamp; ctx.opts=opts;
+ctx.N=[data.stim.N]; ctx.stimCond=[data.stim.cond];
+ctx.drive=cell(1,nS); ctx.t0=ones(1,nS);
+used=false(1,nS); used(unique(tr.stim))=true;
+for m=1:nS
+    if ~used(m), continue; end
+    dr=slMakeDrive(data.stim(m), spec, scale, fs);
+    ctx.drive{m}=dr;
+    ctx.t0(m)=slStimT0(spec,dr,data.stim(m), opts, fs);
+end
+% Esum{m,g} -- EEG of ALL trials that share stimulus m and group g,
+% nsum(m,g) counts number of trials
+ctx.Esum=cell(nS, nG); ctx.nsum=zeros(nS,nG);
+nD=numel(dsamp);
+ctx.n=zeros(nG, nD); ctx.sE=repmat({zeros(1,nU)}, nG, nD); ctx.EE=repmat({zeros(1, nU)}, nG, nD);
+for jj= 1:ntr
+    m=tr.stim(jj); g=gid(jj);
+    E=tr.eeg{jj}(:,chn);
+    if opts.averageChannels, E=mean(E,2); end
+    if any(~isfinite(E(:)))
+        error('slFit:nan', 'EEG contains Nan/Inf (trials %d). Remove or interpolate first.',jj); 
+    end
+    if isempty(ctx.Esum{m,g})
+        ctx.Esum{m,g}=E;
+    else
+        ctx.Esum{m,g}=ctx.Esum{m,g}+E;
+    end
+    ctx.nsum(m,g)=ctx.nsum(m,g)+1;
+    for di=1:nD
+        d=dsamp(di); ia=ctx.t0(m); N=ctx.N(m);
+        if N-d>=ia
+            seg=E(ia+d:N,:);
+            ctx.n(g,di)=ctx.n(g,di) + size(seg,1);
+            ctx.sE{g,di}=ctx.sE{g,di}+sum(seg,1);
+            ctx.EE{g,di}=ctx.EE{g,di}+sum(seg.^2, 1);
+        end
+    end
+end
 end
