@@ -87,7 +87,7 @@ if ischar(opts.channels)
 else 
     chn=opts.channels(:)'; 
 end
-% number of oscillating units...
+% number of measurement units...
 nU=numel(chn); if opts.averageChannels, nU=1; end
 if isfield(opts,'scale') && ~isempty(opts.scale)
     scale=opts.scale; % reuse normalization of an earlier fit (kappa keeps its meaning)
@@ -268,5 +268,53 @@ for jj= 1:ntr
             ctx.EE{g,di}=ctx.EE{g,di}+sum(seg.^2, 1);
         end
     end
+end
+end
+% ---
+function res=runChunk(ctx, spec, freeNames, Gp, nU, nG, keepSurface, share)
+    [S,B,DD]=evalGrid(ctx, spec, freeNames, Gp, 1:nG, 1:nU);
+    Pc= size(S, 1);
+    if share
+        ms=reshape(mean(S,2), Pc, nG); % mean r^2 over electrodes
+        [mx, im]=max(ms, [],1); 
+        res.S=zeros(nU,nG); res.B=res.S; res.D=res.S; res.idx=repmat(im,nU,1);
+        for g=1:nG
+            res.S(:,g)=S(im(g), :, g).'; res.B(:,g)=B(im(g), :, g).'; 
+            res.D(:,g)=DD(im(g), :,g).';
+        end
+        res.crit=mx;
+    else
+        [mx, im]=max(ms, [], 1);
+        res.S=reshape(mx, nU, nG); res.idx=reshape(im, nU, nG);
+        lin=reshape(im, nU, nG) + ...
+        (repmat((1:nU).', 1, nG) - 1) * Pc + ...
+        (repmat(1:nG, nU, 1) - 1) * Pc * nU;
+        res.B=reshape(B(lin), nU, nG); res.D=reshape(DD(lin), nU, nG);
+        res.crit=[];
+    end
+    if keepSurface
+        res.surface=single(S);
+    end
+end
+% ---
+function [S, B, DD]=evalGrid(ctx,spec,freeNames,Gp,gsel,csel)
+% Score a batch of parameter sets Gp (Pc x nf) for groups gsel and units
+% csel.
+% Returns S, B (complex beta1 + ibeta2), DD (index of best delay) as Pc x
+% NC x nG arrays
+Pc=size(Gp, 1); nC=numel(csel); nG=numel(gsel); nD=numel(ctx.dsamp);
+sR1=zeros(Pc, nG, nD); sR2=sR1; R11=sR1; R22=sR1; R12=sR1;
+RE=cell(nG, nD);
+% initialize
+for gi=1:nG
+    for di=1:nD
+        RE{gi,di}=zeros(2*Pc, nC);
+    end
+end
+stims=find(any(ctx.nsum(:,gsel)>0,2)).';
+for m=stims
+    giList=find(ctx.nsum(m, gsel) > 0);
+    par=expandPar(spec, freeNames, Gp, ctx.stimCond(m));
+    W=slSimulate(spec.model, par, ctx.drive{m}, ctx.N(m), ctx.fs, spec.theta0);
 end
 end
