@@ -16,4 +16,18 @@ function W = slSimulate(model, par, drive, N, fs, theta0)
 % fair to say that driven-oscillator behavior in general doesn't depend on
 % gamma?
 % dw/dt = (lambda + i*omega)*w - lambda*|w|^2*w + kappa*S(t)
+% 
+% Three phase-entraining mechanisms:
+% reset: closed form, no time looping: w = exp(i*omega*(t-tLastEvent))
+% events: impulse-only drive. Loops over events (not samples). Between
+    %   events the unforced SL relaxation is solved exactly (logistic radius,
+    %   uniform rotation); a kick adds kappa*weight at the event sample.
+% stepper: a continuous drive. Strang splitting -- half-kick (trapezoid
+        % rule) / exact free flow / half-kick. 2nd order; the free low carries the
+        % stiff part (omega, lambda) exactly so f_nat up to nyquist/4 is fine...
+% Convention: state at sample n INCLUDES any impulse located at sample n.
+
+f=par.fNat(:).'; lam=par.lambda(:).'; kap=par.kappa(:).';
+P=numel(f);
+ev=drive.evIdx(:); evw=
 end
